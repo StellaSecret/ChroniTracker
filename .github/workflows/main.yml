@@ -98,7 +98,7 @@ jobs:
         shardTotal: [2]
     runs-on: ubuntu-latest
     container:
-      image: mcr.microsoft.com/playwright:v1.65.0-noble
+      image: mcr.microsoft.com/playwright:v1.66.0-noble
     permissions:
       contents: read
     steps:
@@ -284,13 +284,11 @@ jobs:
     outputs:
       artifact-name: artifacts-${{ github.run_number }}
     env:
-      # GitHub Actions does not expose repository secrets to workflow runs triggered
-      # by Dependabot or by pull requests from forks. Trying to sign with an empty
-      # KEYSTORE_BASE64 produces a 0-byte "keystore" and Gradle fails with a
-      # confusing "Tag number over 30 is not supported" error. So on those runs we
-      # skip signing entirely and build an unsigned debug APK/AAB just to confirm
-      # the app still compiles.
-      HAS_SIGNING_SECRETS: ${{ github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+      # Sign only on trusted pushes to main. PRs (even same-repo PRs) and Dependabot
+      # runs use the build-review environment, where signing secrets are not
+      # available; signing there decodes an empty keystore and fails with the
+      # cryptic "Tag number over 30 is not supported" error.
+      HAS_SIGNING_SECRETS: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -312,8 +310,27 @@ jobs:
         if: env.HAS_SIGNING_SECRETS == 'true'
         run: echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 --decode > android/app/chronitracker-release.jks
 
+      - name: Verify signing keystore
+        if: env.HAS_SIGNING_SECRETS == 'true'
+        env:
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD || secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          ks=android/app/chronitracker-release.jks
+          [ -s "$ks" ] || { echo "::error::KEYSTORE_BASE64 is missing or empty"; exit 1; }
+          [ -n "$STORE_PASSWORD" ] || { echo "::error::Set STORE_PASSWORD (or KEYSTORE_PASSWORD)"; exit 1; }
+          [ -n "$KEY_ALIAS" ] || { echo "::error::Set KEY_ALIAS"; exit 1; }
+          [ -n "$KEY_PASSWORD" ] || { echo "::error::Set KEY_PASSWORD"; exit 1; }
+          keytool -list -keystore "$ks" -storepass "$STORE_PASSWORD" -alias "$KEY_ALIAS" > /dev/null
+
       - name: Build signed Bundle & APK (release)
         if: env.HAS_SIGNING_SECRETS == 'true'
+        env:
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD || secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           cd android
           chmod +x gradlew
@@ -321,9 +338,9 @@ jobs:
           sed -i "s/versionCode .*/versionCode $VCODE/" app/build.gradle
           ./gradlew bundleRelease assembleRelease \
             -Pandroid.injected.signing.store.file=$GITHUB_WORKSPACE/android/app/chronitracker-release.jks \
-            -Pandroid.injected.signing.store.password="${{ secrets.KEYSTORE_PASSWORD }}" \
-            -Pandroid.injected.signing.key.alias="${{ secrets.KEY_ALIAS }}" \
-            -Pandroid.injected.signing.key.password="${{ secrets.KEY_PASSWORD }}" --no-daemon
+            -Pandroid.injected.signing.store.password="$STORE_PASSWORD" \
+            -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
+            -Pandroid.injected.signing.key.password="$KEY_PASSWORD" --no-daemon
 
       - name: Build unsigned Bundle & APK (no repo secrets on this run)
         if: env.HAS_SIGNING_SECRETS != 'true'
